@@ -277,6 +277,15 @@ box_usbhost_endpoint_sm_t *box_usbhost_endpoint_sm_create(box_usbhost_controller
 	return handle;
 }
 
+static void box_trace(const char *what, const void *sm, const IOUSBHostCIMessage *m, long a, long b) {
+	static int on = -1;
+	if (on < 0) on = getenv("USBCI_TRACE") != NULL;
+	if (!on) return;
+	if (m == NULL) { NSLog(@"trace %s sm=%p msg=NULL %ld %ld", what, sm, a, b); return; }
+	NSLog(@"trace %s sm=%p msg=%p type=0x%02x ctl=0x%08x d0=0x%08x d1=0x%016llx | %ld %ld", what, sm, m,
+	    (unsigned)(m->control & 0x3f), m->control, m->data0, (unsigned long long)m->data1, a, b);
+}
+
 void box_usbhost_endpoint_sm_destroy(box_usbhost_endpoint_sm_t *endpoint) {
 	if (endpoint != NULL && endpoint->object != NULL) {
 		CFBridgingRelease(endpoint->object);
@@ -287,6 +296,7 @@ void box_usbhost_endpoint_sm_destroy(box_usbhost_endpoint_sm_t *endpoint) {
 bool box_usbhost_endpoint_sm_respond(box_usbhost_endpoint_sm_t *endpoint, const IOUSBHostCIMessage *command, int status, char **error_out) {
 	IOUSBHostCIEndpointStateMachine *state_machine = box_endpoint_sm(endpoint);
 	NSError *error = nil;
+	box_trace("ep-command", endpoint, command, status, state_machine.endpointState);
 	if (![state_machine inspectCommand:command error:&error]) {
 		box_set_error_from_nserror(error_out, @"IOUSBHostCIEndpointStateMachine inspectCommand", error);
 		return false;
@@ -302,6 +312,7 @@ bool box_usbhost_endpoint_sm_process_doorbell(box_usbhost_endpoint_sm_t *endpoin
 	IOUSBHostCIEndpointStateMachine *state_machine = box_endpoint_sm(endpoint);
 	NSError *error = nil;
 	BOOL ok = [state_machine processDoorbell:(IOUSBHostCIDoorbell)doorbell error:&error];
+	box_trace("doorbell", endpoint, state_machine.currentTransferMessage, doorbell, ok);
 	if (!ok) {
 		box_set_error_from_nserror(error_out, @"IOUSBHostCIEndpointStateMachine processDoorbell", error);
 	}
@@ -316,7 +327,9 @@ const IOUSBHostCIMessage *box_usbhost_endpoint_sm_current_transfer(box_usbhost_e
 bool box_usbhost_endpoint_sm_complete(box_usbhost_endpoint_sm_t *endpoint, const IOUSBHostCIMessage *message, int status, size_t transfer_length, char **error_out) {
 	IOUSBHostCIEndpointStateMachine *state_machine = box_endpoint_sm(endpoint);
 	NSError *error = nil;
+	box_trace("complete", endpoint, message, status, (long)transfer_length);
 	BOOL ok = [state_machine enqueueTransferCompletionForMessage:message status:(IOUSBHostCIMessageStatus)status transferLength:transfer_length error:&error];
+	box_trace("complete->cur", endpoint, state_machine.currentTransferMessage, ok, state_machine.endpointState);
 	if (!ok) {
 		box_set_error_from_nserror(error_out, @"IOUSBHostCIEndpointStateMachine enqueueTransferCompletion", error);
 	}
