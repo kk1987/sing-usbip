@@ -15,7 +15,13 @@ import (
 	"github.com/spf13/cobra"
 )
 
-var deviceMatches []string
+var (
+	deviceMatches []string
+	policyPath    string
+	controlSocket string
+	controlGroup  string
+	controlListen string
+)
 
 var runCommand = &cobra.Command{
 	Use:   "run",
@@ -30,6 +36,10 @@ var runCommand = &cobra.Command{
 
 func init() {
 	runCommand.Flags().StringArrayVarP(&deviceMatches, "device", "d", nil, "device to export or import (repeatable)")
+	runCommand.Flags().StringVar(&policyPath, "policy", "", "server: decide per device which to export, with rules and a default kept in this file (Linux)")
+	runCommand.Flags().StringVar(&controlSocket, "control", "", "server with --policy: control the policy over a Unix socket at this path")
+	runCommand.Flags().StringVar(&controlGroup, "control-group", "", "group that may use the --control socket")
+	runCommand.Flags().StringVar(&controlListen, "control-listen", "", "server with --policy: also control it over TCP at this address")
 	mainCommand.AddCommand(runCommand)
 }
 
@@ -51,18 +61,23 @@ func runService(_ *cobra.Command, _ []string) error {
 }
 
 func runServer(ctx context.Context, devices []usbip.DeviceMatch) error {
-	if len(devices) == 0 {
-		return E.New("at least one --device match is required")
+	if len(devices) == 0 && policyPath == "" {
+		return E.New("at least one --device match or --policy is required")
 	}
 	listenAddress, err := parseListenAddress(serverAddress, usbip.DefaultPort)
 	if err != nil {
 		return err
 	}
-	service, err := usbip.NewServerService(ctx, usbip.ServerOptions{
+	options := usbip.ServerOptions{
 		Logger:        log.StdLogger(),
 		Devices:       devices,
 		ListenAddress: listenAddress,
-	})
+	}
+	startPolicy, err := setupPolicy(ctx, &options)
+	if err != nil {
+		return err
+	}
+	service, err := usbip.NewServerService(ctx, options)
 	if err != nil {
 		return err
 	}
@@ -70,6 +85,13 @@ func runServer(ctx context.Context, devices []usbip.DeviceMatch) error {
 	if err != nil {
 		_ = service.Close()
 		return err
+	}
+	if startPolicy != nil {
+		err = startPolicy(service)
+		if err != nil {
+			_ = service.Close()
+			return err
+		}
 	}
 	for _, match := range devices {
 		log.Info("exporting ", formatDeviceMatch(match))
