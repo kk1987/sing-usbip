@@ -87,7 +87,8 @@ box_usbhost_controller_t *box_usbhost_controller_create(uintptr_t ref, uint8_t p
 				| IOUSBHostCIMessageControlNoResponse
 				| IOUSBHostCIMessageControlValid
 				| (port_count << IOUSBHostCICapabilitiesMessageControlPortCountPhase),
-			.data0 = (1 << IOUSBHostCICapabilitiesMessageData0CommandTimeoutThresholdPhase)
+			// 2^3 = 8 s, which covers darwinPortResetTimeout
+			.data0 = (3 << IOUSBHostCICapabilitiesMessageData0CommandTimeoutThresholdPhase)
 				| (2 << IOUSBHostCICapabilitiesMessageData0ConnectionLatencyPhase),
 			.data1 = 0,
 		};
