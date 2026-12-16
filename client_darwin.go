@@ -16,7 +16,19 @@ import (
 type darwinControllerEvent struct {
 	command  *darwinCIMessage
 	doorbell uint32
+	// disconnect: the USB/IP peer is gone (the device was unplugged from
+	// the exporting host, or the connection dropped)
+	disconnect bool
 }
+
+// darwinDisconnectGrace bounds how long a controller whose peer is gone
+// waits for the kernel to destroy the device after the port reported it
+// disconnected, before the controller is torn down regardless.
+const darwinDisconnectGrace = 5 * time.Second
+
+// darwinDisconnectSettle is how long the controller stays up, with the port
+// empty, after the kernel destroyed the disconnected device.
+const darwinDisconnectSettle = time.Second
 
 type darwinEndpointKey struct {
 	device   uint8
@@ -38,6 +50,7 @@ type darwinVirtualController struct {
 	controller   *darwinUSBHostController
 	events       chan darwinControllerEvent
 	done         chan struct{}
+	doneOnce     sync.Once
 	eventDone    chan struct{}
 	closeOnce    sync.Once
 	runErr       error
@@ -45,6 +58,7 @@ type darwinVirtualController struct {
 
 	powered     bool
 	connected   bool
+	gone        bool
 	nextAddress uint8
 	devices     map[uint8]*darwinUSBHostDeviceSM
 	endpoints   map[darwinEndpointKey]*darwinEndpoint
@@ -107,11 +121,23 @@ func (c *darwinVirtualController) requestClose() {
 	})
 }
 
+// watchPeer turns the end of the USB/IP session into a port disconnect
+// instead of tearing the controller down under the device: with a CDC NCM
+// device such as an iPhone, the network interfaces then go away the way they
+// do when a cable is pulled.
 func (c *darwinVirtualController) watchPeer() {
-	defer close(c.done)
-	defer c.cancel()
-	<-c.peer.Done()
+	select {
+	case <-c.peer.Done():
+	case <-c.ctx.Done():
+		return
+	}
 	c.runErr = c.peer.Err()
+	c.enqueueEvent(darwinControllerEvent{disconnect: true})
+}
+
+func (c *darwinVirtualController) finish() {
+	c.cancel()
+	c.doneOnce.Do(func() { close(c.done) })
 }
 
 func (c *darwinVirtualController) Done() <-chan struct{} {
@@ -138,19 +164,51 @@ func (c *darwinVirtualController) enqueueEvent(event darwinControllerEvent) {
 
 func (c *darwinVirtualController) eventLoop() {
 	defer close(c.eventDone)
+	defer c.finish()
 	defer c.teardownIOUSBHostState()
+	var grace, settle <-chan time.Time
 	for {
 		select {
 		case <-c.ctx.Done():
+			c.logger.Debug("controller closing: ", context.Cause(c.ctx))
+			return
+		case <-settle:
+			return
+		case <-grace:
+			c.logger.Debug("device not destroyed within ", darwinDisconnectGrace, " of the disconnect; closing the controller")
 			return
 		case event := <-c.events:
-			if event.command != nil {
+			switch {
+			case event.disconnect:
+				c.logger.Debug("USB/IP peer gone (", c.runErr, "); disconnecting the port, devices ", len(c.devices), ", endpoints ", len(c.endpoints))
+				c.gone = true
+				err := c.controller.disconnectPort(1)
+				if err != nil {
+					c.logger.Debug("port disconnect: ", err)
+					return
+				}
+				c.connected = false
+				timer := time.NewTimer(darwinDisconnectGrace)
+				defer timer.Stop()
+				grace = timer.C
+			case event.command != nil:
 				c.handleCommand(*event.command)
-			} else {
+			default:
 				c.handleDoorbell(event.doorbell)
 			}
 			if c.ctx.Err() != nil {
+				c.logger.Debug("controller closing after an event: ", context.Cause(c.ctx))
 				return
+			}
+			if c.gone && len(c.devices) == 0 && len(c.endpoints) == 0 && settle == nil {
+				// The response to DeviceDestroy is still in the kernel's
+				// command queue: closing the controller now makes the
+				// kernel fail the destroy ("unexpected command
+				// completion"). Let it settle with the port empty first.
+				c.logger.Debug("device destroyed after the disconnect; closing the controller in ", darwinDisconnectSettle)
+				timer := time.NewTimer(darwinDisconnectSettle)
+				defer timer.Stop()
+				settle = timer.C
 			}
 		}
 	}
@@ -171,7 +229,7 @@ func (c *darwinVirtualController) handleCommand(message darwinCIMessage) {
 		c.connected = false
 		err = c.controller.respondPort(message, ciStatusSuccess, c.powered, c.connected, c.info.Speed)
 	case ciMsgPortReset, ciMsgPortStatus, ciMsgPortResume:
-		if c.powered {
+		if c.powered && !c.gone {
 			c.connected = true
 		}
 		err = c.controller.respondPort(message, ciStatusSuccess, c.powered, c.connected, c.info.Speed)

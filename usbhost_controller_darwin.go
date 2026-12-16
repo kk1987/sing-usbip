@@ -128,6 +128,14 @@ func (c *darwinUSBHostController) respondPort(message darwinCIMessage, status in
 	return nil
 }
 
+func (c *darwinUSBHostController) disconnectPort(port uint8) error {
+	var errorPtr *C.char
+	if !bool(C.box_usbhost_port_disconnect(c.handle, C.uint8_t(port), &errorPtr)) {
+		return darwinCError(errorPtr)
+	}
+	return nil
+}
+
 func (c *darwinUSBHostController) createDeviceSM(message darwinCIMessage) (*darwinUSBHostDeviceSM, error) {
 	cMessage := message.c()
 	var errorPtr *C.char

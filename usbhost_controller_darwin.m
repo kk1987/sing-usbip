@@ -220,6 +220,33 @@ bool box_usbhost_port_respond(box_usbhost_controller_t *controller, const IOUSBH
 	return ok;
 }
 
+// Report the device on a root port as gone, as unplugging it from a real
+// controller does: clearing the port's connected state sends the kernel a
+// PortEvent with ConnectChange, and the kernel then destroys the device's
+// endpoints and the device itself through its usual commands.
+bool box_usbhost_port_disconnect(box_usbhost_controller_t *controller, uint8_t port_number, char **error_out) {
+	BoxUSBHostController *box = box_controller(controller);
+	if (box == nil) {
+		box_set_error_string(error_out, @"IOUSBHostCIPortStateMachine disconnect: invalid handle");
+		return false;
+	}
+	NSError *error = nil;
+	IOUSBHostCIPortStateMachine *port = [box.controller getPortStateMachineForPort:port_number error:&error];
+	if (port == nil) {
+		box_set_error_from_nserror(error_out, @"IOUSBHostControllerInterface getPortStateMachineForPort", error);
+		return false;
+	}
+	if (!port.powered || !port.connected) {
+		return true;
+	}
+	port.connected = NO;
+	if (![port updateLinkState:IOUSBHostCILinkStateRxDetect speed:port.speed inhibitLinkStateChange:NO error:&error]) {
+		box_set_error_from_nserror(error_out, @"IOUSBHostCIPortStateMachine updateLinkState", error);
+		return false;
+	}
+	return true;
+}
+
 box_usbhost_device_sm_t *box_usbhost_device_sm_create(box_usbhost_controller_t *controller, const IOUSBHostCIMessage *command, char **error_out) {
 	BoxUSBHostController *box = box_controller(controller);
 	NSError *error = nil;
