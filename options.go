@@ -23,9 +23,15 @@ func (m DeviceMatch) IsZero() bool {
 }
 
 type ServerOptions struct {
-	Logger        logger.ContextLogger
-	Devices       []DeviceMatch
-	AllDevices    bool
+	Logger     logger.ContextLogger
+	Devices    []DeviceMatch
+	AllDevices bool
+	// DeviceFilter, if set, is asked about every device the matches (or
+	// AllDevices) select, hubs excluded, on every reconcile; a device is
+	// exported only while it returns true. It runs with the service's
+	// reconcile lock held: it must not call back into the service. Call
+	// ServerService.Reconcile after its answers change. Linux only.
+	DeviceFilter  func(DeviceKey) bool
 	Listen        ListenFunc
 	ListenAddress M.Socksaddr
 }

@@ -43,7 +43,7 @@ type ServerListener struct {
 }
 
 func NewServerService(ctx context.Context, options ServerOptions) (*ServerService, error) {
-	if len(options.Devices) == 0 && !options.AllDevices {
+	if len(options.Devices) == 0 && !options.AllDevices && options.DeviceFilter == nil {
 		return nil, E.New("devices: at least one match is required")
 	}
 	for i, deviceMatch := range options.Devices {
@@ -56,7 +56,7 @@ func NewServerService(ctx context.Context, options ServerOptions) (*ServerServic
 		serviceLogger = logger.NOP()
 	}
 	matches := options.Devices
-	if options.AllDevices {
+	if options.AllDevices || len(matches) == 0 {
 		matches = nil
 	}
 	ctx, cancel := context.WithCancel(ctx)
@@ -64,6 +64,15 @@ func NewServerService(ctx context.Context, options ServerOptions) (*ServerServic
 	if err != nil {
 		cancel()
 		return nil, err
+	}
+	if options.DeviceFilter != nil {
+		filtered, ok := host.(interface{ setDeviceFilter(func(DeviceKey) bool) })
+		if !ok {
+			cancel()
+			_ = host.Close()
+			return nil, E.New("device filter: not supported on this platform")
+		}
+		filtered.setDeviceFilter(options.DeviceFilter)
 	}
 	return newServerServiceWithHost(ctx, cancel, serviceLogger, options, host), nil
 }
@@ -310,6 +319,13 @@ func (s *ServerService) finishImport(reservation *importReservation, opened bool
 		s.ledger.BroadcastIfChanged()
 	}
 	s.reconcileAccess.Unlock()
+}
+
+// Reconcile re-evaluates which devices are exported, e.g. after the answers
+// of ServerOptions.DeviceFilter changed. Devices no longer selected are
+// taken from their importers and given back to their host drivers.
+func (s *ServerService) Reconcile() error {
+	return s.reconcileAndBroadcast(true)
 }
 
 func (s *ServerService) reconcileAndBroadcast(notify bool) error {
