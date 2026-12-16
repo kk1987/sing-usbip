@@ -105,6 +105,7 @@ func newLinuxExportIdentity(descriptor sysfsDevice) linuxExportIdentity {
 type linuxExportHost struct {
 	logger  logger.ContextLogger
 	matches []DeviceMatch
+	filter  func(DeviceKey) bool
 
 	runCtx    context.Context
 	runCancel context.CancelFunc
@@ -129,6 +130,10 @@ func newLinuxExportHost(ctx context.Context, logger logger.ContextLogger, matche
 		matches:   matches,
 		exports:   make(map[string]*linuxExport),
 	}
+}
+
+func (h *linuxExportHost) setDeviceFilter(filter func(DeviceKey) bool) {
+	h.filter = filter
 }
 
 func (h *linuxExportHost) Start() error {
@@ -287,6 +292,9 @@ func (h *linuxExportHost) Reconcile(isReserved func(busid string) bool) (ExportI
 			if h.matches != nil {
 				h.logger.Warn("skip hub device ", devices[idx].BusID)
 			}
+			continue
+		}
+		if h.filter != nil && !h.filter(keys[idx]) {
 			continue
 		}
 		desired[devices[idx].BusID] = devices[idx]
