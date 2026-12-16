@@ -46,6 +46,8 @@ type pendingTransfer struct {
 	requestLen  int
 	bufferPtr   unsafe.Pointer
 	noResponse  bool
+	// configuration descriptor reply: hide UAS alternate settings (hideUASAltSettings)
+	configDescriptor bool
 }
 
 func newDarwinEndpoint(ctx context.Context, logger logger.ContextLogger, stateMachine *darwinUSBHostEndpointSM, peer *UsbIpPeer, currentFrame func() uint64, devID uint32, speed uint32, interval int32, key darwinEndpointKey) *darwinEndpoint {
@@ -267,6 +269,9 @@ func (p *pendingTransfer) accept(response SubmitResponse) (int32, int, error) {
 			ScatterIsoResponse(dst, response.Buffer[:copyLength], response.IsoPackets)
 		} else {
 			copy(dst[:copyLength], response.Buffer[:copyLength])
+			if p.configDescriptor {
+				hideUASAltSettings(dst[:copyLength])
+			}
 		}
 	}
 	return response.Status, actualLength, nil
@@ -381,12 +386,13 @@ func (e *darwinEndpoint) startControlDataTransfer(transfer darwinCITransfer, mes
 		return nil
 	}
 	return &pendingTransfer{
-		transaction: transaction,
-		transfer:    transfer,
-		direction:   direction,
-		requestLen:  length,
-		bufferPtr:   message.bufferPointer(),
-		noResponse:  noResponse,
+		transaction:      transaction,
+		transfer:         transfer,
+		direction:        direction,
+		requestLen:       length,
+		bufferPtr:        message.bufferPointer(),
+		noResponse:       noResponse,
+		configDescriptor: direction == USBIPDirIn && isConfigDescriptorRequest(setup),
 	}
 }
 
