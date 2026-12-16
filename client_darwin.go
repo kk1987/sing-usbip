@@ -228,7 +228,13 @@ func (c *darwinVirtualController) handleCommand(message darwinCIMessage) {
 		c.powered = false
 		c.connected = false
 		err = c.controller.respondPort(message, ciStatusSuccess, c.powered, c.connected, c.info.Speed)
-	case ciMsgPortReset, ciMsgPortStatus, ciMsgPortResume:
+	case ciMsgPortReset:
+		if c.powered && !c.gone {
+			c.resetDevice()
+			c.connected = true
+		}
+		err = c.controller.respondPort(message, ciStatusSuccess, c.powered, c.connected, c.info.Speed)
+	case ciMsgPortStatus, ciMsgPortResume:
 		if c.powered && !c.gone {
 			c.connected = true
 		}
@@ -250,6 +256,45 @@ func (c *darwinVirtualController) handleCommand(message darwinCIMessage) {
 		c.logger.Debug("IOUSBHostCI command ", fmt.Sprintf("0x%02x", message.messageType()), ": ", err)
 		c.requestClose()
 		return
+	}
+}
+
+// darwinPortResetTimeout bounds the wait for the server to reset the device.
+const darwinPortResetTimeout = 10 * time.Second
+
+// resetDevice resets the real device when macOS resets the port: a SET_FEATURE(PORT_RESET) request to the port, which
+// Linux usbip-host turns into usb_reset_device (stub_rx.c, is_reset_device_cmd) and completes without sending it to
+// the device. A device can need it: a USB to SATA bridge last driven over UAS does not answer Bulk-Only commands until
+// it is reset, and macOS's mass storage driver resets the port to recover it. Errors are logged and the port reset
+// still succeeds, as it did before resets were forwarded.
+func (c *darwinVirtualController) resetDevice() {
+	transaction, err := c.peer.Submit(SubmitCommand{
+		Header: DataHeader{
+			Command:   CmdSubmit,
+			DevID:     c.info.DevID(),
+			Direction: USBIPDirOut,
+			Endpoint:  0,
+		},
+		NumberOfPackets: nonIsoPacketCount,
+		Setup:           [8]byte{0x23, 0x03, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00},
+	})
+	if err != nil {
+		c.logger.Debug("port reset: ", err)
+		return
+	}
+	timer := time.NewTimer(darwinPortResetTimeout)
+	defer timer.Stop()
+	select {
+	case <-transaction.Done():
+		response, err := transaction.Wait()
+		if err != nil || response.Status != 0 {
+			c.logger.Debug("port reset: status ", response.Status, ", ", err)
+		}
+	case <-timer.C:
+		c.logger.Debug("port reset: no answer in ", darwinPortResetTimeout)
+		_ = transaction.Cancel()
+	case <-c.ctx.Done():
+		_ = transaction.Cancel()
 	}
 }
 
