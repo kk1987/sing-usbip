@@ -10,7 +10,6 @@ package main
 //	list
 //	attach BUSID | detach BUSID      by hand, until the device is unplugged
 //	rule BUSID always|never|none
-//	allow BUSID on|off               let an internal (fixed) device be passed through
 //	default on|off|auto
 //	viewer front|back                the guest is (not) fullscreen and focused;
 //	                                 back is implied when the connection closes
@@ -58,13 +57,6 @@ func (p *passthroughPolicy) handleCommand(id uint64, line string) controlReply {
 		err = p.setPass(arg(1), fields[0] == "attach")
 	case "rule":
 		err = p.setRule(arg(1), arg(2))
-	case "allow":
-		switch arg(2) {
-		case "on", "off":
-			err = p.setAllow(arg(1), arg(2) == "on")
-		default:
-			err = E.New("allow BUSID on|off")
-		}
 	case "default":
 		err = p.setDefault(arg(1))
 	case "viewer":

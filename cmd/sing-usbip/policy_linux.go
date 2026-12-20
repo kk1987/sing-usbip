@@ -11,10 +11,8 @@ package main
 // is changed by hand (attach/detach) or a rule or the default changes. The
 // decision for a new device:
 //
-//   - Hubs are never exported. Devices on a fixed (internal) port, as sysfs
-//     "removable" reports it, are not eligible unless listed with "allow";
-//     an allowed fixed device is exported only by hand or by an "always"
-//     rule, never by the default.
+//   - Hubs and devices on a fixed (internal) port, as sysfs "removable"
+//     reports it, are never exported.
 //   - An "always" or "never" rule for the device decides.
 //   - Otherwise the default decides: on, off, or auto. Auto exports the
 //     device when the viewer reports that the guest is in front (fullscreen
@@ -73,7 +71,6 @@ type passthroughPolicy struct {
 	access  sync.Mutex
 	def     policyDefault
 	rules   map[string]ruleMode
-	allow   map[string]bool
 	viewer  bool
 	viewers map[uint64]bool
 	plugs   map[string]*plugState
@@ -84,7 +81,6 @@ func newPassthroughPolicy(path string) (*passthroughPolicy, error) {
 		path:    path,
 		def:     defaultAuto,
 		rules:   make(map[string]ruleMode),
-		allow:   make(map[string]bool),
 		viewers: make(map[uint64]bool),
 		plugs:   make(map[string]*plugState),
 	}
@@ -158,16 +154,16 @@ func (p *passthroughPolicy) load() error {
 			default:
 				return E.New(p.path, ":", line, ": default must be on, off or auto")
 			}
-		case string(ruleAlways), string(ruleNever), "allow":
+		case string(ruleAlways), string(ruleNever):
 			key, err := parseKey(fields[1])
 			if err != nil {
 				return E.Cause(err, p.path, ":", line)
 			}
-			if fields[0] == "allow" {
-				p.allow[key] = true
-			} else {
-				p.rules[key] = ruleMode(fields[0])
-			}
+			p.rules[key] = ruleMode(fields[0])
+		case "allow":
+			// Internal devices could once be allowed; they no longer can be,
+			// and the next save drops the line.
+			log.Warn(p.path, ":", line, ": allow is gone, internal devices stay with the host")
 		default:
 			return E.New(p.path, ":", line, ": unknown directive ", fields[0])
 		}
@@ -178,7 +174,7 @@ func (p *passthroughPolicy) load() error {
 func (p *passthroughPolicy) saveLocked() error {
 	var b strings.Builder
 	b.WriteString("# USB passthrough policy of sing-usbip (run --policy); rewritten when it is changed at run time.\n")
-	b.WriteString("# default on|off|auto; always|never VID:PID[:SERIAL]; allow VID:PID[:SERIAL] (a fixed, internal device)\n")
+	b.WriteString("# default on|off|auto; always|never VID:PID[:SERIAL]\n")
 	fmt.Fprintf(&b, "default %s\n", p.def)
 	keys := make([]string, 0, len(p.rules))
 	for key := range p.rules {
@@ -187,14 +183,6 @@ func (p *passthroughPolicy) saveLocked() error {
 	slices.Sort(keys)
 	for _, key := range keys {
 		fmt.Fprintf(&b, "%s %s\n", p.rules[key], key)
-	}
-	keys = keys[:0]
-	for key := range p.allow {
-		keys = append(keys, key)
-	}
-	slices.Sort(keys)
-	for _, key := range keys {
-		fmt.Fprintf(&b, "allow %s\n", key)
 	}
 	err := os.MkdirAll(filepath.Dir(p.path), 0o755)
 	if err != nil {
@@ -234,25 +222,13 @@ func isFixed(busid string) bool {
 	return readAttr(busid, "removable") == "fixed"
 }
 
-func (p *passthroughPolicy) allowedLocked(vendor, product uint16, serial string) bool {
-	_, allowed, _ := lookup(p.allow, vendor, product, serial)
-	return allowed
-}
-
-func (p *passthroughPolicy) eligibleLocked(busid string, vendor, product uint16, serial string) bool {
-	return !isFixed(busid) || p.allowedLocked(vendor, product, serial)
-}
-
 // decideLocked is the decision for a device without a manual override.
 func (p *passthroughPolicy) decideLocked(busid string, vendor, product uint16, serial string) bool {
-	if !p.eligibleLocked(busid, vendor, product, serial) {
+	if isFixed(busid) {
 		return false
 	}
 	if _, rule, ok := lookup(p.rules, vendor, product, serial); ok {
 		return rule == ruleAlways
-	}
-	if isFixed(busid) {
-		return false
 	}
 	switch p.def {
 	case defaultOn:
@@ -285,14 +261,11 @@ func (p *passthroughPolicy) filter(key usbip.DeviceKey) bool {
 	p.access.Lock()
 	defer p.access.Unlock()
 	plug := p.plugLocked(key.BusID, key.VendorID, key.ProductID, key.Serial)
-	if !p.eligibleLocked(key.BusID, key.VendorID, key.ProductID, key.Serial) {
-		return false
-	}
-	return plug.pass
+	return plug.pass && !isFixed(key.BusID)
 }
 
 // reapplyLocked re-decides every plugged device without a manual override,
-// after a rule, an allow entry or the default changed.
+// after a rule or the default changed.
 func (p *passthroughPolicy) reapplyLocked() {
 	for busid, plug := range p.plugs {
 		if _, err := os.Stat(filepath.Join(sysUSBDevices, busid)); err != nil {
@@ -370,7 +343,6 @@ type deviceStatus struct {
 	Key      string `json:"key"`
 	Name     string `json:"name"`
 	Fixed    bool   `json:"fixed"`
-	Allowed  bool   `json:"allowed"`
 	Eligible bool   `json:"eligible"`
 	Rule     string `json:"rule"`
 	RuleKey  string `json:"rule_key,omitempty"`
@@ -397,16 +369,15 @@ func (p *passthroughPolicy) status() policyStatus {
 	result := policyStatus{Default: string(p.def), Viewer: p.viewer, Devices: []deviceStatus{}}
 	for _, device := range listPolicyDevices() {
 		status := deviceStatus{
-			BusID:   device.busid,
-			Key:     deviceKeyString(device.vendor, device.product, device.serial),
-			Name:    device.name,
-			Fixed:   isFixed(device.busid),
-			Allowed: p.allowedLocked(device.vendor, device.product, device.serial),
+			BusID: device.busid,
+			Key:   deviceKeyString(device.vendor, device.product, device.serial),
+			Name:  device.name,
+			Fixed: isFixed(device.busid),
 		}
 		if status.Name == "" {
 			status.Name = fmt.Sprintf("%04x:%04x", device.vendor, device.product)
 		}
-		status.Eligible = !status.Fixed || status.Allowed
+		status.Eligible = !status.Fixed
 		if key, rule, ok := lookup(p.rules, device.vendor, device.product, device.serial); ok {
 			status.Rule, status.RuleKey = string(rule), key
 		}
@@ -445,9 +416,9 @@ func (p *passthroughPolicy) setPass(busid string, pass bool) error {
 		p.access.Unlock()
 		return err
 	}
-	if pass && !p.eligibleLocked(busid, device.vendor, device.product, device.serial) {
+	if pass && isFixed(busid) {
 		p.access.Unlock()
-		return E.New(busid, " is an internal device; allow it first")
+		return E.New(busid, " is an internal device, which stays with the host")
 	}
 	plug := p.plugLocked(busid, device.vendor, device.product, device.serial)
 	plug.pass, plug.override = pass, true
@@ -484,30 +455,6 @@ func (p *passthroughPolicy) setRule(busid, mode string) error {
 	}
 	if plug, ok := p.plugs[busid]; ok {
 		plug.override = false
-	}
-	return p.commitLocked()
-}
-
-func (p *passthroughPolicy) setAllow(busid string, allow bool) error {
-	p.access.Lock()
-	device, err := p.findDeviceLocked(busid)
-	if err != nil {
-		p.access.Unlock()
-		return err
-	}
-	if allow {
-		p.allow[deviceKeyString(device.vendor, device.product, device.serial)] = true
-	} else {
-		for {
-			key, _, ok := lookup(p.allow, device.vendor, device.product, device.serial)
-			if !ok {
-				break
-			}
-			delete(p.allow, key)
-		}
-		if plug, ok := p.plugs[busid]; ok {
-			plug.override = false
-		}
 	}
 	return p.commitLocked()
 }
