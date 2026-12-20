@@ -196,10 +196,13 @@ func (e *darwinEndpoint) abortPending(pending *pendingTransfer, retiredByCommand
 		return
 	}
 	_, err := pending.transaction.Wait()
-	if err == nil {
+	if err == nil && pending.transfer.message.messageType() != ciMsgIsochronousTransfer {
 		e.finalizePending(pending)
 		return
 	}
+	// The buffer of an isochronous transfer retired by a command is gone by
+	// then: writing a completed one's data into it crashed (SIGSEGV). It ends
+	// as stopped, without its data.
 	if pending.noResponse {
 		return
 	}
