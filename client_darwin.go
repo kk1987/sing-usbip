@@ -38,12 +38,12 @@ type darwinEndpointKey struct {
 var _ AttachedSession = (*darwinVirtualController)(nil)
 
 type darwinVirtualController struct {
-	ctx       context.Context
-	cancel    context.CancelFunc
-	logger    logger.ContextLogger
-	conn      net.Conn
-	info      DeviceInfoTruncated
-	startTime time.Time
+	ctx        context.Context
+	cancel     context.CancelFunc
+	logger     logger.ContextLogger
+	conn       net.Conn
+	info       DeviceInfoTruncated
+	startTicks uint64
 
 	peer *UsbIpPeer
 
@@ -56,6 +56,7 @@ type darwinVirtualController struct {
 	runErr       error
 	eventStarted atomic.Bool
 
+	active      bool
 	powered     bool
 	connected   bool
 	gone        bool
@@ -73,7 +74,7 @@ func newDarwinVirtualController(ctx context.Context, logger logger.ContextLogger
 		logger:      logger,
 		conn:        conn,
 		info:        info,
-		startTime:   time.Now(),
+		startTicks:  darwinCIFrameTimestamp(),
 		events:      make(chan darwinControllerEvent, 64),
 		done:        make(chan struct{}),
 		eventDone:   make(chan struct{}),
@@ -85,7 +86,12 @@ func newDarwinVirtualController(ctx context.Context, logger logger.ContextLogger
 }
 
 func (c *darwinVirtualController) CurrentFrame() uint64 {
-	return uint64(time.Since(c.startTime) / time.Millisecond)
+	frame, _ := darwinCIFrameClock(c.startTicks)
+	return frame
+}
+
+func (c *darwinVirtualController) currentFrameAndTimestamp() (uint64, uint64) {
+	return darwinCIFrameClock(c.startTicks)
 }
 
 func (c *darwinVirtualController) Start() error {
@@ -167,6 +173,12 @@ func (c *darwinVirtualController) eventLoop() {
 	defer c.finish()
 	defer c.teardownIOUSBHostState()
 	var grace, settle <-chan time.Time
+	// AppleUSBUserHCI rejects isochronous I/O with kIOReturnNotReady when the
+	// frame reference ages past ~1525 ms. Proactively pushing frame updates
+	// every second while active matches the SDK guidance and keeps the frame
+	// reference fresh across rapid alternate-setting switches.
+	frameTicker := time.NewTicker(time.Second)
+	defer frameTicker.Stop()
 	for {
 		select {
 		case <-c.ctx.Done():
@@ -177,6 +189,13 @@ func (c *darwinVirtualController) eventLoop() {
 		case <-grace:
 			c.logger.Debug("device not destroyed within ", darwinDisconnectGrace, " of the disconnect; closing the controller")
 			return
+		case <-frameTicker.C:
+			if c.active && !c.gone {
+				frame, timestamp := c.currentFrameAndTimestamp()
+				if err := c.controller.updateFrame(frame, timestamp); err != nil {
+					c.logger.Debug("update frame: ", err)
+				}
+			}
 		case event := <-c.events:
 			switch {
 			case event.disconnect:
@@ -217,10 +236,19 @@ func (c *darwinVirtualController) eventLoop() {
 func (c *darwinVirtualController) handleCommand(message darwinCIMessage) {
 	var err error
 	switch message.messageType() {
-	case ciMsgControllerPowerOn, ciMsgControllerPowerOff, ciMsgControllerStart, ciMsgControllerPause:
+	case ciMsgControllerPowerOn:
 		err = c.controller.respond(message, ciStatusSuccess)
+	case ciMsgControllerPowerOff, ciMsgControllerPause:
+		c.active = false
+		err = c.controller.respond(message, ciStatusSuccess)
+	case ciMsgControllerStart:
+		err = c.controller.respond(message, ciStatusSuccess)
+		if err == nil {
+			c.active = true
+		}
 	case ciMsgControllerFrameNumber:
-		err = c.controller.respondFrame(message, ciStatusSuccess, c.CurrentFrame(), darwinCIFrameTimestamp())
+		frame, timestamp := c.currentFrameAndTimestamp()
+		err = c.controller.respondFrame(message, ciStatusSuccess, frame, timestamp)
 	case ciMsgPortPowerOn:
 		c.powered = true
 		err = c.controller.respondPort(message, ciStatusSuccess, c.powered, c.connected, c.info.Speed)

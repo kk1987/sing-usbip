@@ -119,6 +119,14 @@ func (c *darwinUSBHostController) respondFrame(message darwinCIMessage, status i
 	return nil
 }
 
+func (c *darwinUSBHostController) updateFrame(frame uint64, timestamp uint64) error {
+	var errorPtr *C.char
+	if !bool(C.box_usbhost_controller_update_frame(c.handle, C.uint64_t(frame), C.uint64_t(timestamp), &errorPtr)) {
+		return darwinCError(errorPtr)
+	}
+	return nil
+}
+
 func (c *darwinUSBHostController) respondPort(message darwinCIMessage, status int, powered bool, connected bool, speed uint32) error {
 	cMessage := message.c()
 	var errorPtr *C.char
@@ -284,6 +292,13 @@ func (m darwinCIMessage) endpointDescriptor() (uint8, uint8, bool) {
 
 func darwinCIFrameTimestamp() uint64 {
 	return uint64(C.box_usbhost_now())
+}
+
+func darwinCIFrameClock(startTicks uint64) (uint64, uint64) {
+	var frame C.uint64_t
+	var timestamp C.uint64_t
+	C.box_usbhost_frame_clock(C.uint64_t(startTicks), &frame, &timestamp)
+	return uint64(frame), uint64(timestamp)
 }
 
 //export box_usbip_darwin_controller_command

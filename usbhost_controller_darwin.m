@@ -196,6 +196,24 @@ bool box_usbhost_controller_respond_frame(box_usbhost_controller_t *controller, 
 	return ok;
 }
 
+bool box_usbhost_controller_update_frame(box_usbhost_controller_t *controller, uint64_t frame, uint64_t timestamp, char **error_out) {
+	BoxUSBHostController *box = box_controller(controller);
+	if (box == nil) {
+		box_set_error_string(error_out, @"IOUSBHostCIControllerStateMachine updateFrame: invalid handle");
+		return false;
+	}
+	NSError *error = nil;
+	IOUSBHostCIControllerStateMachine *state_machine = box.controller.controllerStateMachine;
+	if (state_machine.controllerState != IOUSBHostCIControllerStateActive) {
+		return true;
+	}
+	BOOL ok = [state_machine enqueueUpdatedFrame:frame timestamp:timestamp error:&error];
+	if (!ok) {
+		box_set_error_from_nserror(error_out, @"IOUSBHostCIControllerStateMachine enqueueUpdatedFrame", error);
+	}
+	return ok;
+}
+
 bool box_usbhost_port_respond(box_usbhost_controller_t *controller, const IOUSBHostCIMessage *command, int status, bool powered, bool connected, uint32_t speed, char **error_out) {
 	BoxUSBHostController *box = box_controller(controller);
 	if (box == nil || command == NULL) {
@@ -459,4 +477,23 @@ bool box_usbhost_ci_endpoint_descriptor(const IOUSBHostCIMessage *message, uint8
 
 uint64_t box_usbhost_now(void) {
 	return mach_absolute_time();
+}
+
+void box_usbhost_frame_clock(uint64_t start_ticks, uint64_t *frame_out, uint64_t *timestamp_out) {
+	static mach_timebase_info_data_t timebase;
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		mach_timebase_info(&timebase);
+	});
+	uint64_t now = mach_absolute_time();
+	uint64_t delta = now >= start_ticks ? (now - start_ticks) : 0;
+	__uint128_t elapsed_ns = ((__uint128_t)delta * timebase.numer) / timebase.denom;
+	uint64_t frame = (uint64_t)(elapsed_ns / 1000000ULL);
+	__uint128_t frame_ticks = ((__uint128_t)frame * 1000000ULL * timebase.denom) / timebase.numer;
+	if (frame_out != NULL) {
+		*frame_out = frame;
+	}
+	if (timestamp_out != NULL) {
+		*timestamp_out = start_ticks + (uint64_t)frame_ticks;
+	}
 }
