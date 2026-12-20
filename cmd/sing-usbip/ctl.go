@@ -21,7 +21,7 @@ var ctlCommand = &cobra.Command{
 	Short: "Send one command to the passthrough policy of a running server",
 	Long: "Send one command to the passthrough policy of a running server (run --policy)\n" +
 		"and print the JSON reply. Commands: list; attach|detach BUSID;\n" +
-		"rule BUSID always|never|none; allow BUSID on|off; default on|off|auto.",
+		"rule BUSID always|never|none; default on|off|auto.",
 	Args: cobra.MinimumNArgs(1),
 	RunE: runCtl,
 }
