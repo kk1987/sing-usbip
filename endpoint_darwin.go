@@ -108,46 +108,73 @@ func (e *darwinEndpoint) EnqueueDoorbell(doorbell uint32) {
 	}
 }
 
-// popCommand returns the earliest queued command and discards any doorbells
-// that preceded it: once the kernel issues a command (such as EndpointPause,
-// EndpointReset, EndpointSetNext or EndpointDestroy), earlier doorbells are
-// obsolete and must not re-activate the endpoint after the command runs.
+// stopsEndpoint reports whether a command leaves the endpoint's earlier
+// doorbells obsolete: after EndpointPause, EndpointReset, EndpointSetNext or
+// EndpointDestroy the kernel rings again for whatever it wants run, and a
+// doorbell from before must not re-activate the endpoint. EndpointUpdate
+// leaves the transfers in place, so the doorbells before it still count.
+func stopsEndpoint(command *darwinCIMessage) bool {
+	switch command.messageType() {
+	case ciMsgEndpointPause, ciMsgEndpointReset, ciMsgEndpointSetNext, ciMsgEndpointDestroy:
+		return true
+	}
+	return false
+}
+
+// dropObsoleteDoorbellsLocked drops the doorbells queued before the first
+// command that stops the endpoint.
+func (e *darwinEndpoint) dropObsoleteDoorbellsLocked() {
+	stop := -1
+	for i, event := range e.events {
+		if event.command != nil && stopsEndpoint(event.command) {
+			stop = i
+			break
+		}
+	}
+	if stop <= 0 {
+		return
+	}
+	kept := e.events[:0]
+	for i, event := range e.events {
+		if i >= stop || event.command != nil {
+			kept = append(kept, event)
+		}
+	}
+	clear(e.events[len(kept):])
+	e.events = kept
+}
+
+func (e *darwinEndpoint) removeEventLocked(i int) darwinEndpointEvent {
+	event := e.events[i]
+	remaining := i + copy(e.events[i:], e.events[i+1:])
+	clear(e.events[remaining:])
+	e.events = e.events[:remaining]
+	return event
+}
+
+// popCommand takes the earliest queued command, for an endpoint with a
+// transfer in flight.
 func (e *darwinEndpoint) popCommand() (darwinCIMessage, bool) {
 	e.eventMu.Lock()
 	defer e.eventMu.Unlock()
+	e.dropObsoleteDoorbellsLocked()
 	for i, event := range e.events {
 		if event.command != nil {
-			command := *event.command
-			remaining := copy(e.events, e.events[i+1:])
-			clear(e.events[remaining:])
-			e.events = e.events[:remaining]
-			return command, true
+			return *e.removeEventLocked(i).command, true
 		}
 	}
 	return darwinCIMessage{}, false
 }
 
-// popEvent returns the next event in arrival order, dropping any doorbells
-// that precede a queued command.
+// popEvent takes the next event in arrival order.
 func (e *darwinEndpoint) popEvent() (darwinEndpointEvent, bool) {
 	e.eventMu.Lock()
 	defer e.eventMu.Unlock()
+	e.dropObsoleteDoorbellsLocked()
 	if len(e.events) == 0 {
 		return darwinEndpointEvent{}, false
 	}
-	for i, event := range e.events {
-		if event.command != nil {
-			remaining := copy(e.events, e.events[i+1:])
-			clear(e.events[remaining:])
-			e.events = e.events[:remaining]
-			return event, true
-		}
-	}
-	event := e.events[0]
-	remaining := copy(e.events, e.events[1:])
-	clear(e.events[remaining:])
-	e.events = e.events[:remaining]
-	return event, true
+	return e.removeEventLocked(0), true
 }
 
 func (e *darwinEndpoint) Close() {
