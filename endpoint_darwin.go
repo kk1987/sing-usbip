@@ -5,6 +5,7 @@ package usbip
 import (
 	"context"
 	"errors"
+	"sync"
 	"unsafe"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -17,6 +18,11 @@ const (
 	usbEndpointTransferBulk        uint8 = 2
 	usbEndpointTransferInterrupt   uint8 = 3
 )
+
+type darwinEndpointEvent struct {
+	command  *darwinCIMessage
+	doorbell uint32
+}
 
 type darwinEndpoint struct {
 	ctx    context.Context
@@ -31,9 +37,11 @@ type darwinEndpoint struct {
 	interval     int32
 	key          darwinEndpointKey
 
-	commandCh  chan darwinCIMessage
-	doorbellCh chan uint32
-	workerDone chan struct{}
+	eventMu     sync.Mutex
+	events      []darwinEndpointEvent
+	eventNotify chan struct{}
+	cmdNotify   chan struct{}
+	workerDone  chan struct{}
 
 	setup    [8]byte
 	setupSet bool
@@ -63,8 +71,8 @@ func newDarwinEndpoint(ctx context.Context, logger logger.ContextLogger, stateMa
 		speed:        speed,
 		interval:     interval,
 		key:          key,
-		commandCh:    make(chan darwinCIMessage, 4),
-		doorbellCh:   make(chan uint32, 16),
+		eventNotify:  make(chan struct{}, 1),
+		cmdNotify:    make(chan struct{}, 1),
 		workerDone:   make(chan struct{}),
 	}
 	go e.worker()
@@ -72,19 +80,74 @@ func newDarwinEndpoint(ctx context.Context, logger logger.ContextLogger, stateMa
 }
 
 func (e *darwinEndpoint) Command(message darwinCIMessage) {
+	msg := message
+	e.eventMu.Lock()
+	e.events = append(e.events, darwinEndpointEvent{command: &msg})
+	e.eventMu.Unlock()
 	select {
-	case e.commandCh <- message:
-	case <-e.ctx.Done():
+	case e.cmdNotify <- struct{}{}:
+	default:
+	}
+	select {
+	case e.eventNotify <- struct{}{}:
+	default:
 	}
 }
 
 func (e *darwinEndpoint) EnqueueDoorbell(doorbell uint32) {
-	select {
-	case e.doorbellCh <- doorbell:
-	case <-e.ctx.Done():
-	default:
-		e.logger.Debug("endpoint doorbell queue overflow ", e.key.device, ".", e.key.endpoint)
+	e.eventMu.Lock()
+	if n := len(e.events); n > 0 && e.events[n-1].command == nil && e.events[n-1].doorbell == doorbell {
+		e.eventMu.Unlock()
+		return
 	}
+	e.events = append(e.events, darwinEndpointEvent{doorbell: doorbell})
+	e.eventMu.Unlock()
+	select {
+	case e.eventNotify <- struct{}{}:
+	default:
+	}
+}
+
+// popCommand returns the earliest queued command and discards any doorbells
+// that preceded it: once the kernel issues a command (such as EndpointPause,
+// EndpointReset, EndpointSetNext or EndpointDestroy), earlier doorbells are
+// obsolete and must not re-activate the endpoint after the command runs.
+func (e *darwinEndpoint) popCommand() (darwinCIMessage, bool) {
+	e.eventMu.Lock()
+	defer e.eventMu.Unlock()
+	for i, event := range e.events {
+		if event.command != nil {
+			command := *event.command
+			remaining := copy(e.events, e.events[i+1:])
+			clear(e.events[remaining:])
+			e.events = e.events[:remaining]
+			return command, true
+		}
+	}
+	return darwinCIMessage{}, false
+}
+
+// popEvent returns the next event in arrival order, dropping any doorbells
+// that precede a queued command.
+func (e *darwinEndpoint) popEvent() (darwinEndpointEvent, bool) {
+	e.eventMu.Lock()
+	defer e.eventMu.Unlock()
+	if len(e.events) == 0 {
+		return darwinEndpointEvent{}, false
+	}
+	for i, event := range e.events {
+		if event.command != nil {
+			remaining := copy(e.events, e.events[i+1:])
+			clear(e.events[remaining:])
+			e.events = e.events[:remaining]
+			return event, true
+		}
+	}
+	event := e.events[0]
+	remaining := copy(e.events, e.events[1:])
+	clear(e.events[remaining:])
+	e.events = e.events[:remaining]
+	return event, true
 }
 
 func (e *darwinEndpoint) Close() {
@@ -106,11 +169,7 @@ func (e *darwinEndpoint) worker() {
 
 	for {
 		if pending != nil {
-			select {
-			case <-e.ctx.Done():
-				e.abortPending(pending, false)
-				return
-			case message := <-e.commandCh:
+			if message, ok := e.popCommand(); ok {
 				e.abortPending(pending, true)
 				pending = nil
 				if e.handleCommand(message) {
@@ -118,11 +177,28 @@ func (e *darwinEndpoint) worker() {
 				}
 				pendingDoorbell = false
 				previousNoResponse = nil
+				continue
+			}
+			select {
+			case <-e.ctx.Done():
+				e.abortPending(pending, false)
+				return
+			case <-e.cmdNotify:
+				continue
 			case <-pending.transaction.Done():
 				e.finalizePending(pending)
 				pending = nil
 				pendingDoorbell = true
 			}
+			continue
+		}
+
+		if message, ok := e.popCommand(); ok {
+			if e.handleCommand(message) {
+				return
+			}
+			pendingDoorbell = false
+			previousNoResponse = nil
 			continue
 		}
 
@@ -146,20 +222,27 @@ func (e *darwinEndpoint) worker() {
 			continue
 		}
 
-		select {
-		case <-e.ctx.Done():
-			return
-		case message := <-e.commandCh:
-			if e.handleCommand(message) {
-				return
+		if event, ok := e.popEvent(); ok {
+			if event.command != nil {
+				if e.handleCommand(*event.command) {
+					return
+				}
+				previousNoResponse = nil
+				continue
 			}
-		case doorbell := <-e.doorbellCh:
-			err := e.stateMachine.processDoorbell(doorbell)
+			err := e.stateMachine.processDoorbell(event.doorbell)
 			if err != nil {
 				e.logger.Debug("process doorbell: ", err)
 				continue
 			}
 			pendingDoorbell = true
+			continue
+		}
+
+		select {
+		case <-e.ctx.Done():
+			return
+		case <-e.eventNotify:
 		}
 	}
 }
@@ -195,8 +278,8 @@ func (e *darwinEndpoint) abortPending(pending *pendingTransfer, retiredByCommand
 		e.finalizePending(pending)
 		return
 	}
-	_, err := pending.transaction.Wait()
-	if err == nil && pending.transfer.message.messageType() != ciMsgIsochronousTransfer {
+	response, err := pending.transaction.Wait()
+	if err == nil && response.Status == 0 && pending.transfer.message.messageType() != ciMsgIsochronousTransfer {
 		e.finalizePending(pending)
 		return
 	}
@@ -206,7 +289,7 @@ func (e *darwinEndpoint) abortPending(pending *pendingTransfer, retiredByCommand
 	if pending.noResponse {
 		return
 	}
-	if errors.Is(err, ErrCanceled) && pending.transfer.message.messageType() == ciMsgStatusTransfer {
+	if (errors.Is(err, ErrCanceled) || response.Status == usbipStatusECONNRESET) && pending.transfer.message.messageType() == ciMsgStatusTransfer {
 		// EndpointStopped leaves the current descriptor in place. A resumed
 		// no-data control request still needs its original setup packet.
 		e.setupSet = true
