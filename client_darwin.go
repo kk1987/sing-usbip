@@ -56,14 +56,16 @@ type darwinVirtualController struct {
 	runErr       error
 	eventStarted atomic.Bool
 
-	active      bool
-	powered     bool
-	connected   bool
-	gone        bool
-	nextAddress uint8
-	devices     map[uint8]*darwinUSBHostDeviceSM
-	endpoints   map[darwinEndpointKey]*darwinEndpoint
-	draining    []*darwinEndpoint
+	active       bool
+	lastFrame    uint64
+	lastFrameSet bool
+	powered      bool
+	connected    bool
+	gone         bool
+	nextAddress  uint8
+	devices      map[uint8]*darwinUSBHostDeviceSM
+	endpoints    map[darwinEndpointKey]*darwinEndpoint
+	draining     []*darwinEndpoint
 }
 
 func newDarwinVirtualController(ctx context.Context, logger logger.ContextLogger, conn net.Conn, info DeviceInfoTruncated) *darwinVirtualController {
@@ -192,8 +194,13 @@ func (c *darwinVirtualController) eventLoop() {
 		case <-frameTicker.C:
 			if c.active && !c.gone {
 				frame, timestamp := c.currentFrameAndTimestamp()
-				if err := c.controller.updateFrame(frame, timestamp); err != nil {
-					c.logger.Debug("update frame: ", err)
+				if !c.lastFrameSet || frame >= c.lastFrame+500 {
+					if err := c.controller.updateFrame(frame, timestamp); err != nil {
+						c.logger.Debug("update frame: ", err)
+					} else {
+						c.lastFrame = frame
+						c.lastFrameSet = true
+					}
 				}
 			}
 		case event := <-c.events:
@@ -248,7 +255,15 @@ func (c *darwinVirtualController) handleCommand(message darwinCIMessage) {
 		}
 	case ciMsgControllerFrameNumber:
 		frame, timestamp := c.currentFrameAndTimestamp()
+		if c.lastFrameSet && frame <= c.lastFrame {
+			time.Sleep(time.Millisecond)
+			frame, timestamp = c.currentFrameAndTimestamp()
+		}
 		err = c.controller.respondFrame(message, ciStatusSuccess, frame, timestamp)
+		if err == nil {
+			c.lastFrame = frame
+			c.lastFrameSet = true
+		}
 	case ciMsgPortPowerOn:
 		c.powered = true
 		err = c.controller.respondPort(message, ciStatusSuccess, c.powered, c.connected, c.info.Speed)
