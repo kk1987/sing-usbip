@@ -12,6 +12,8 @@ box_usbhost_controller_t *box_usbhost_controller_create(uintptr_t ref, uint8_t p
 void box_usbhost_controller_destroy(box_usbhost_controller_t *controller);
 bool box_usbhost_controller_respond(box_usbhost_controller_t *controller, const IOUSBHostCIMessage *command, int status, char **error_out);
 bool box_usbhost_controller_respond_frame(box_usbhost_controller_t *controller, const IOUSBHostCIMessage *command, int status, uint64_t frame, uint64_t timestamp, char **error_out);
+bool box_usbhost_controller_update_frame(box_usbhost_controller_t *controller, uint64_t frame, uint64_t timestamp, char **error_out);
+void box_usbhost_frame_clock(uint64_t start_ticks, uint64_t *frame_out, uint64_t *timestamp_out);
 bool box_usbhost_port_respond(box_usbhost_controller_t *controller, const IOUSBHostCIMessage *command, int status, bool powered, bool connected, uint32_t speed, char **error_out);
 bool box_usbhost_port_disconnect(box_usbhost_controller_t *controller, uint8_t port_number, char **error_out);
 box_usbhost_device_sm_t *box_usbhost_device_sm_create(box_usbhost_controller_t *controller, const IOUSBHostCIMessage *command, char **error_out);
