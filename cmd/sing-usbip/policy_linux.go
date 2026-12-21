@@ -222,6 +222,19 @@ func isFixed(busid string) bool {
 	return readAttr(busid, "removable") == "fixed"
 }
 
+// isStorage reports whether one of the device's interfaces is a mass storage one (class 0x08), such as a USB disk,
+// a card reader or a dock's storage function.
+func isStorage(busid string) bool {
+	classes, _ := filepath.Glob(filepath.Join(sysUSBDevices, busid+":*", "bInterfaceClass"))
+	for _, path := range classes {
+		content, err := os.ReadFile(path)
+		if err == nil && strings.TrimSpace(string(content)) == "08" {
+			return true
+		}
+	}
+	return false
+}
+
 // decideLocked is the decision for a device without a manual override.
 func (p *passthroughPolicy) decideLocked(busid string, vendor, product uint16, serial string) bool {
 	if isFixed(busid) {
@@ -343,6 +356,7 @@ type deviceStatus struct {
 	Key      string `json:"key"`
 	Name     string `json:"name"`
 	Fixed    bool   `json:"fixed"`
+	Storage  bool   `json:"storage"`
 	Eligible bool   `json:"eligible"`
 	Rule     string `json:"rule"`
 	RuleKey  string `json:"rule_key,omitempty"`
@@ -369,10 +383,11 @@ func (p *passthroughPolicy) status() policyStatus {
 	result := policyStatus{Default: string(p.def), Viewer: p.viewer, Devices: []deviceStatus{}}
 	for _, device := range listPolicyDevices() {
 		status := deviceStatus{
-			BusID: device.busid,
-			Key:   deviceKeyString(device.vendor, device.product, device.serial),
-			Name:  device.name,
-			Fixed: isFixed(device.busid),
+			BusID:   device.busid,
+			Key:     deviceKeyString(device.vendor, device.product, device.serial),
+			Name:    device.name,
+			Fixed:   isFixed(device.busid),
+			Storage: isStorage(device.busid),
 		}
 		if status.Name == "" {
 			status.Name = fmt.Sprintf("%04x:%04x", device.vendor, device.product)
