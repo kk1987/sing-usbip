@@ -17,7 +17,8 @@ package main
 //   - Otherwise the default decides: on, off, or auto. Auto exports the
 //     device when the viewer reports that the guest is in front (fullscreen
 //     and focused) at the moment the device appears. Losing focus later
-//     does not take a device back.
+//     does not take a device back. Auto keeps keyboards and mice with the
+//     host: the viewer hands their input to the guest, so they work in both.
 //
 // Rules and the default live in FILE; the per-device decisions do not
 // survive a restart of the server.
@@ -62,6 +63,9 @@ type plugState struct {
 	serial   string
 	pass     bool
 	override bool
+	pending  bool // no decision yet: its interfaces are not there
+	known    bool // input is
+	input    bool // a keyboard or a mouse
 }
 
 type passthroughPolicy struct {
@@ -235,21 +239,59 @@ func isStorage(busid string) bool {
 	return false
 }
 
-// decideLocked is the decision for a device without a manual override.
-func (p *passthroughPolicy) decideLocked(busid string, vendor, product uint16, serial string) bool {
-	if isFixed(busid) {
-		return false
+// readInput reports whether the device is a keyboard or a mouse and nothing else: all its interfaces are HID (class
+// 0x03) and one of them speaks the boot protocol of a keyboard (1) or a mouse (2). A game controller has no boot
+// protocol; a security key that also types has a smart card interface. The device is announced before it is configured:
+// ready is false until all its interfaces are there (and again while usbip-host has it).
+func readInput(devices, busid string) (input, ready bool) {
+	attr := func(name, attribute string) string {
+		content, _ := os.ReadFile(filepath.Join(devices, name, attribute))
+		return strings.TrimSpace(string(content))
 	}
-	if _, rule, ok := lookup(p.rules, vendor, product, serial); ok {
-		return rule == ruleAlways
+	interfaces, _ := filepath.Glob(filepath.Join(devices, busid+":*"))
+	if count, err := strconv.Atoi(attr(busid, "bNumInterfaces")); err != nil || count == 0 || len(interfaces) != count {
+		return false, false
+	}
+	other := false
+	for _, path := range interfaces {
+		name := filepath.Base(path)
+		protocol := attr(name, "bInterfaceProtocol")
+		switch attr(name, "bInterfaceClass") {
+		case "":
+			return false, false
+		case "03":
+			if attr(name, "bInterfaceSubClass") == "01" && (protocol == "01" || protocol == "02") {
+				input = true
+			}
+		default:
+			other = true
+		}
+	}
+	return input && !other, true
+}
+
+// decideLocked decides about a device without a manual override.
+func (p *passthroughPolicy) decideLocked(busid string, plug *plugState) {
+	if !plug.known {
+		plug.input, plug.known = readInput(sysUSBDevices, busid)
+	}
+	plug.pending = false
+	if isFixed(busid) {
+		plug.pass = false
+		return
+	}
+	if _, rule, ok := lookup(p.rules, plug.vendor, plug.product, plug.serial); ok {
+		plug.pass = rule == ruleAlways
+		return
 	}
 	switch p.def {
 	case defaultOn:
-		return true
+		plug.pass = true
 	case defaultAuto:
-		return p.viewer
+		plug.pending = p.viewer && !plug.known && !plug.pass
+		plug.pass = p.viewer && !plug.input && !plug.pending
 	default:
-		return false
+		plug.pass = false
 	}
 }
 
@@ -259,13 +301,19 @@ func (p *passthroughPolicy) plugLocked(busid string, vendor, product uint16, ser
 	devnum := readAttr(busid, "devnum")
 	plug, ok := p.plugs[busid]
 	if ok && plug.devnum == devnum && plug.vendor == vendor && plug.product == product && plug.serial == serial {
+		if !plug.pending {
+			return plug
+		}
+	} else {
+		plug = &plugState{devnum: devnum, vendor: vendor, product: product, serial: serial}
+		p.plugs[busid] = plug
+	}
+	p.decideLocked(busid, plug)
+	if plug.pending {
 		return plug
 	}
-	plug = &plugState{devnum: devnum, vendor: vendor, product: product, serial: serial}
-	plug.pass = p.decideLocked(busid, vendor, product, serial)
-	p.plugs[busid] = plug
 	log.Info("policy: ", busid, " ", deviceKeyString(vendor, product, serial), " plugged in, passthrough ", plug.pass,
-		" (default ", string(p.def), ", viewer in front ", p.viewer, ")")
+		" (default ", string(p.def), ", viewer in front ", p.viewer, ", keyboard or mouse ", plug.input, ")")
 	return plug
 }
 
@@ -288,7 +336,7 @@ func (p *passthroughPolicy) reapplyLocked() {
 		if plug.override {
 			continue
 		}
-		plug.pass = p.decideLocked(busid, plug.vendor, plug.product, plug.serial)
+		p.decideLocked(busid, plug)
 	}
 }
 
@@ -436,7 +484,7 @@ func (p *passthroughPolicy) setPass(busid string, pass bool) error {
 		return E.New(busid, " is an internal device, which stays with the host")
 	}
 	plug := p.plugLocked(busid, device.vendor, device.product, device.serial)
-	plug.pass, plug.override = pass, true
+	plug.pass, plug.override, plug.pending = pass, true, false
 	p.access.Unlock()
 	log.Info("policy: ", busid, " passthrough ", pass, " by hand")
 	p.reconcile()
