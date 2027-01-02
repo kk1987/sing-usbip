@@ -195,10 +195,24 @@ func (e *darwinEndpoint) handleCommand(message *darwinCIMessage, pending *pendin
 
 func (e *darwinEndpoint) finalizePending(pending *pendingTransfer, command *darwinCIMessage) {
 	response, err := pending.transaction.Wait()
+	// A server may answer an unlinked transfer with RET_SUBMIT -ECONNRESET.
+	// One that completed but lost the data it read counts as canceled too, so
+	// that macOS can have it sent again instead of seeing an empty reply.
+	resultLost := err == nil && pending.transaction.resultLost
+	canceled := errors.Is(err, ErrCanceled) || err == nil && response.Status == usbipStatusECONNRESET ||
+		resultLost && pending.direction == USBIPDirIn && pending.requestLen > 0
+	isochronous := pending.transfer.message.messageType() == ciMsgIsochronousTransfer
 	var status int
 	var length int
 	switch {
-	case command != nil && errors.Is(err, ErrCanceled):
+	case command != nil && (isochronous && (canceled || err == nil) || canceled && e.key.endpoint != 0 && pending.requestLen == 0):
+		// AppleUSBUserHCI is done with these descriptors whatever the status,
+		// but EndpointStopped leaves the user-mode state machine on them: the
+		// next doorbell would run a transfer whose request and buffer are
+		// gone. Success moves both past it. The data of an isochronous
+		// transfer that completed is dropped, as its buffer may be unmapped.
+		status = ciStatusSuccess
+	case command != nil && canceled:
 		if command.messageType() == ciMsgEndpointPause && e.key.endpoint == 0 {
 			e.pausedControl = uintptr(pending.transfer.ptr)
 			// AppleUSBUserHCI retires a stopped status stage, but the
@@ -220,6 +234,9 @@ func (e *darwinEndpoint) finalizePending(pending *pendingTransfer, command *darw
 		}
 		status = darwinUSBIPStatusToCIStatus(usbStatus)
 		length = actualLength
+		if resultLost && pending.direction == USBIPDirOut {
+			length = pending.requestLen
+		}
 	}
 	if pending.noResponse {
 		return
