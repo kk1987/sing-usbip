@@ -279,3 +279,55 @@ func TestUsbIpPeerConcurrentSubmits(t *testing.T) {
 		t.Fatalf("server side: %v", err)
 	}
 }
+
+// The server may answer the unlink of a transfer it has just completed before
+// it sends the result, or drop the result.
+func TestUsbIpPeerLateSubmitResponse(t *testing.T) {
+	peer, server, _ := newPeerPair(t)
+	submitIn := func() *UrbTransaction {
+		transaction, err := peer.Submit(SubmitCommand{
+			Header:               DataHeader{Command: CmdSubmit, DevID: 1, Direction: USBIPDirIn, Endpoint: 2},
+			TransferBufferLength: 4,
+		})
+		require.NoError(t, err)
+		return transaction
+	}
+
+	var serverDone sync.WaitGroup
+	serverDone.Add(1)
+	go func() {
+		defer serverDone.Done()
+		first := server.readSubmit(t)
+		unlink := server.readUnlink(t)
+		server.writeUnlinkResponse(t, unlink.Header.SeqNum, 0)
+		server.writeSubmitResponse(t, USBIPDirIn, first.Header.SeqNum, 0, []byte{1, 2, 3, 4}, nil)
+		second := server.readSubmit(t)
+		server.writeSubmitResponse(t, USBIPDirIn, second.Header.SeqNum, 0, []byte{5, 6, 7, 8}, nil)
+	}()
+
+	first := submitIn()
+	require.NoError(t, first.Cancel())
+	response, err := first.Wait()
+	require.NoError(t, err)
+	require.Empty(t, response.Buffer)
+	require.True(t, first.resultLost)
+
+	second := submitIn()
+	response, err = second.Wait()
+	require.NoError(t, err)
+	require.Equal(t, []byte{5, 6, 7, 8}, response.Buffer)
+	require.False(t, second.resultLost)
+	serverDone.Wait()
+}
+
+func TestUsbIpPeerLateSubmitsBounded(t *testing.T) {
+	peer, _, _ := newPeerPair(t)
+	for seqnum := range uint32(maxLateSubmits + 10) {
+		peer.expectLate(&UrbTransaction{seqnum: seqnum})
+	}
+	require.Len(t, peer.late, maxLateSubmits)
+	_, found := peer.lateDirection(9)
+	require.False(t, found)
+	_, found = peer.lateDirection(10)
+	require.True(t, found)
+}

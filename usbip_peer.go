@@ -46,6 +46,11 @@ type UsbIpPeer struct {
 	pendingAccess  sync.Mutex
 	pending        map[uint32]*pendingSubmit
 	unlinkBindings map[uint32]uint32
+	// late holds the direction of the submits that a RET_UNLINK with status 0
+	// ended: their RET_SUBMIT may still follow. lateOrder bounds it, as it
+	// does not follow when the server dropped the result.
+	late      map[uint32]uint32
+	lateOrder []uint32
 
 	done      chan struct{}
 	closeOnce sync.Once
@@ -63,6 +68,7 @@ func NewUsbIpPeer(ctx context.Context, logger logger.ContextLogger, conn net.Con
 		conn:           conn,
 		pending:        make(map[uint32]*pendingSubmit),
 		unlinkBindings: make(map[uint32]uint32),
+		late:           make(map[uint32]uint32),
 		done:           make(chan struct{}),
 	}
 	go peer.readLoop()
@@ -212,6 +218,26 @@ func (p *UsbIpPeer) consumeUnlink(unlinkSeqnum uint32) *UrbTransaction {
 	return submit.transaction
 }
 
+const maxLateSubmits = 256
+
+func (p *UsbIpPeer) expectLate(transaction *UrbTransaction) {
+	p.pendingAccess.Lock()
+	defer p.pendingAccess.Unlock()
+	if len(p.lateOrder) == maxLateSubmits {
+		delete(p.late, p.lateOrder[0])
+		p.lateOrder = p.lateOrder[1:]
+	}
+	p.late[transaction.seqnum] = transaction.direction
+	p.lateOrder = append(p.lateOrder, transaction.seqnum)
+}
+
+func (p *UsbIpPeer) lateDirection(seqnum uint32) (uint32, bool) {
+	p.pendingAccess.Lock()
+	defer p.pendingAccess.Unlock()
+	direction, found := p.late[seqnum]
+	return direction, found
+}
+
 func (p *UsbIpPeer) readLoop() {
 	defer close(p.done)
 	stopCloseOnCancel := closeConnOnContextDone(p.ctx, p.conn)
@@ -229,8 +255,19 @@ func (p *UsbIpPeer) readLoop() {
 		case RetSubmit:
 			transaction := p.lookupPending(header.SeqNum)
 			if transaction == nil {
-				p.setReadError(E.New("unexpected RET_SUBMIT seq ", header.SeqNum))
-				return
+				direction, late := p.lateDirection(header.SeqNum)
+				if !late {
+					p.setReadError(E.New("unexpected RET_SUBMIT seq ", header.SeqNum))
+					return
+				}
+				// The server answered the unlink first. The transfer has
+				// ended here already, so read its result off the wire only.
+				_, err = ReadSubmitResponseBody(p.conn, header, direction)
+				if err != nil {
+					p.setReadError(err)
+					return
+				}
+				continue
 			}
 			response, err := ReadSubmitResponseBody(p.conn, header, transaction.direction)
 			if err != nil {
@@ -256,6 +293,12 @@ func (p *UsbIpPeer) readLoop() {
 			if response.Status == usbipStatusECONNRESET {
 				transaction.finalize(SubmitResponse{}, ErrCanceled)
 			} else {
+				// Completed before the unlink, but the result did not come:
+				// usbip-host drops it when the unlink arrives in between.
+				if response.Status == 0 {
+					p.expectLate(transaction)
+					transaction.resultLost = true
+				}
 				transaction.finalize(SubmitResponse{
 					Header: DataHeader{Command: RetSubmit, SeqNum: transaction.seqnum},
 					Status: response.Status,

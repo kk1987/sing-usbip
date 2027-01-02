@@ -15,6 +15,9 @@ type UrbTransaction struct {
 	response  SubmitResponse
 	err       error
 	done      chan struct{}
+	// resultLost is set when the transfer completed but the server sent no
+	// length and data for it. Read it after done is closed.
+	resultLost bool
 }
 
 func (t *UrbTransaction) SeqNum() uint32 {
