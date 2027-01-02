@@ -273,7 +273,9 @@ func (c *darwinVirtualController) handleCommand(message darwinCIMessage) {
 		err = c.controller.respondPort(message, ciStatusSuccess, c.powered, c.connected, c.info.Speed)
 	case ciMsgPortReset:
 		if c.powered && !c.gone {
-			c.resetDevice()
+			if !isAppleMobileDevice(c.info.IDVendor, c.info.IDProduct) {
+				c.resetDevice()
+			}
 			c.connected = true
 		}
 		err = c.controller.respondPort(message, ciStatusSuccess, c.powered, c.connected, c.info.Speed)
