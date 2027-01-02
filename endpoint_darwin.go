@@ -5,6 +5,7 @@ package usbip
 import (
 	"context"
 	"errors"
+	"time"
 	"unsafe"
 
 	E "github.com/sagernet/sing/common/exceptions"
@@ -165,7 +166,9 @@ func (e *darwinEndpoint) handleCommand(message *darwinCIMessage, pending *pendin
 	if inspectErr != nil {
 		e.logger.Debug("inspect endpoint command: ", inspectErr)
 	} else if pending != nil {
-		_ = pending.transaction.Cancel()
+		if e.key.endpoint != 0 || message.messageType() != ciMsgEndpointPause || !e.waitControlTransfer(pending) {
+			_ = pending.transaction.Cancel()
+		}
 		e.finalizePending(pending, message)
 	}
 
@@ -191,6 +194,23 @@ func (e *darwinEndpoint) handleCommand(message *darwinCIMessage, pending *pendin
 		e.interval = updatedInterval
 	}
 	return inspectErr == nil
+}
+
+// darwinControlTransferGrace bounds the wait for a control transfer in flight
+// when its endpoint is paused.
+const darwinControlTransferGrace = 200 * time.Millisecond
+
+func (e *darwinEndpoint) waitControlTransfer(pending *pendingTransfer) bool {
+	timer := time.NewTimer(darwinControlTransferGrace)
+	defer timer.Stop()
+	select {
+	case <-pending.transaction.Done():
+		return true
+	case <-timer.C:
+		return false
+	case <-e.ctx.Done():
+		return false
+	}
 }
 
 func (e *darwinEndpoint) finalizePending(pending *pendingTransfer, command *darwinCIMessage) {
