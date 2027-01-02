@@ -573,6 +573,7 @@ func (h *linuxExportHost) releaseExport(export *linuxExport) error {
 	if err != nil && !os.IsNotExist(err) && !isMissingUSBDeviceError(err) {
 		return err
 	}
+	wasBound := err == nil
 	delErr := writeSysfs(filepath.Join(sysUsbipHostDriver, "match_busid"), "del "+export.busid)
 	if delErr != nil && (os.IsNotExist(delErr) || isMissingUSBDeviceError(delErr)) {
 		delErr = nil
@@ -582,6 +583,15 @@ func (h *linuxExportHost) releaseExport(export *linuxExport) error {
 	}
 	_, err = os.Stat(filepath.Join(sysBusUSBDevices, export.busid))
 	if err != nil {
+		return delErr
+	}
+	if !wasBound {
+		// The exported device left, and another one (or the same one,
+		// enumerated again) has its bus ID. The kernel has offered that one to
+		// the drivers already. usbip-host's rebind must not be written here:
+		// it follows the pointer to the device that left, which is freed by
+		// now, and oopses.
+		h.logger.Info("released ", export.busid, ", which was replaced by a new device")
 		return delErr
 	}
 	// The usbip-host rebind operation also retires the kernel's match entry.
