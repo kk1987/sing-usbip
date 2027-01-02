@@ -373,6 +373,10 @@ func (h *linuxExportHost) Reconcile(isReserved func(busid string) bool) (ExportI
 		}
 	}
 
+	if h.filter != nil {
+		reconcileErrors = append(reconcileErrors, h.releaseStrays(committed, desired, isReserved)...)
+	}
+
 	released := make([]string, 0, len(plan.released))
 	for _, busid := range plan.released {
 		export, found := committed[busid]
@@ -391,6 +395,33 @@ func (h *linuxExportHost) Reconcile(isReserved func(busid string) bool) (ExportI
 		Released: released,
 		Revoked:  plan.toStale,
 	}, E.Errors(reconcileErrors...)
+}
+
+// releaseStrays gives back devices that usbip-host took by itself. The
+// kernel keeps a bus ID in match_busid after its device was unplugged, and
+// the generic usb driver leaves iPhones and iPads to apple-mfi-fastcharge, so
+// usbip-host, registered before that one, claims the next such device on the
+// port even if the filter keeps it with the host. Only with a filter:
+// without one, usbip-host may have devices that another program bound.
+func (h *linuxExportHost) releaseStrays(committed map[string]*linuxExport, desired map[string]sysfsDevice, isReserved func(busid string) bool) []error {
+	bound, err := usbipHostBoundBusIDs()
+	if err != nil {
+		return []error{E.Cause(err, "list usbip-host devices")}
+	}
+	var releaseErrors []error
+	for _, busid := range bound {
+		_, exported := committed[busid]
+		_, wanted := desired[busid]
+		if exported || wanted || isReserved(busid) {
+			continue
+		}
+		h.logger.Info("usbip-host took ", busid, " by itself; giving it back")
+		err = h.releaseExport(&linuxExport{busid: busid})
+		if err != nil {
+			releaseErrors = append(releaseErrors, E.Cause(err, "release ", busid))
+		}
+	}
+	return releaseErrors
 }
 
 func (h *linuxExportHost) FinishImport(busid string) (bool, error) {
